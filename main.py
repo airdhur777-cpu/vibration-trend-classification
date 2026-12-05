@@ -1,3 +1,19 @@
+"""Vibration trend classifier.
+
+Reads one machine's vibration history (timestamps in days, amplitudes) and
+labels the trend: sustained_rise, step_stable, spike_recovery, no_change or
+insufficient_data, plus the onset time of a confirmed change.
+
+Pipeline (see solve): floor detection separates the active readings from
+the inactive floor; the analysis then works on the log of the active
+readings, after isolated single-reading glitches are dropped. A
+two-segment split scan finds the strongest level change; the spike,
+sustained-rise and step shapes are tested against it in that order, and a
+candidate change is reported only if it satisfies the confirmation rules
+(enough active readings, spanning enough days, on both sides of the
+onset). The insufficient-data rules are checked first and take precedence
+over every shape test.
+"""
 import json, math, os
 from statistics import median
 
@@ -56,16 +72,23 @@ def deglitch(y):
     return keep
 
 def sigma_diff(y):
+    # Robust noise scale of the log series, from the MAD of its first
+    # differences: 1.4826 makes the MAD a consistent estimator of the
+    # standard deviation for normal data, and sqrt(2 * step) undoes the
+    # variance growth of a difference taken `step` readings apart.
     if len(y) < 3:
         return 0.05
     step = 1 if len(y) <= 6000 else (len(y) // 3000)
-    d = [y[i + step] - y[i] for i in range(0, len(y) - step, step)]
-    md = med(d)
-    mad = med([abs(x - md) for x in d])
-    s = 1.4826 * mad / math.sqrt(2.0 * step)
-    return max(s, 0.01)
+    diffs = [y[i + step] - y[i] for i in range(0, len(y) - step, step)]
+    med_diff = med(diffs)
+    mad = med([abs(x - med_diff) for x in diffs])
+    sigma = 1.4826 * mad / math.sqrt(2.0 * step)
+    return max(sigma, 0.01)
 
 class PS:
+    """Prefix sums over (t, y): sy/syy/st/stt/sty let any interval's slope
+    and its SSE under a constant or a fitted line be answered in O(1),
+    which is what makes the exhaustive split scans below cheap."""
     def __init__(self, t, y):
         n = len(y)
         self.t = t; self.y = y; self.n = n
@@ -225,8 +248,12 @@ def solve(t, v):
     ta = [t[i] for i in act]
     va = [v[i] for i in act]
     na = len(act)
+    # Insufficient-data rule A: fewer than 15 active readings can never
+    # confirm a change, whatever shape the series appears to have.
     if na < 15:
         return ("insufficient_data", None)
+    # Insufficient-data rule B: the active readings must also span at
+    # least 14 days from first to last.
     if ta[-1] - ta[0] < 14.0:
         return ("insufficient_data", None)
     ya = [math.log(x) for x in va]
